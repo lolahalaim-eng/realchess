@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>RealChess</title>
+<style>
+  :root{--bg:#14161a;--card:#1f232a;--fg:#eef1f5;--mut:#9aa4b2;--acc:#3ea6ff;--ok:#38c172;--bad:#ff5d5d}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif;
+       padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+  h1{font-size:20px;margin:14px 0 8px}
+  .card{background:var(--card);border-radius:14px;padding:14px;margin:10px 0}
+  label{display:block;margin:10px 0 4px;color:var(--mut);font-size:14px}
+  input,select{width:100%;padding:10px;border-radius:10px;border:1px solid #333a45;
+               background:#0f1114;color:var(--fg);font-size:16px}
+  .row{display:flex;gap:10px}.row>*{flex:1}
+  .radio label{display:inline-block;margin-right:16px;color:var(--fg)}
+  .radio input{width:auto}
+  button{width:100%;padding:14px;border:0;border-radius:12px;background:var(--acc);color:#fff;
+         font-size:17px;font-weight:600;margin-top:10px}
+  button.sec{background:#2d3440}
+  button:disabled{opacity:.5}
+  .stage{position:relative;display:none;border-radius:12px;overflow:hidden;background:#000}
+  .stage video,.stage canvas{display:block;width:100%;height:auto}
+  .stage canvas.ov{position:absolute;left:0;top:0;pointer-events:none}
+  #freeze{display:none}
+  #msg{font-size:17px;min-height:46px}
+  #eval,#pgn{color:var(--mut);font-size:14px}
+  #board{display:grid;grid-template-columns:repeat(8,1fr);width:min(100%,320px);margin:8px auto;
+         border-radius:6px;overflow:hidden}
+  #board div{aspect-ratio:1;display:flex;align-items:center;justify-content:center;font-size:clamp(18px,7vw,30px)}
+  .l{background:#e8d9b5;color:#000}.d{background:#b58863;color:#000}
+  .screen{display:none}
+  small{color:var(--mut)}
+</style>
+</head>
+<body>
+<h1>♞ RealChess</h1>
+
+<div class="stage" id="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="freeze"></canvas>
+  <canvas id="overlay" class="ov"></canvas>
+</div>
+
+<!-- 1. настройки -->
+<div class="screen card" id="s-setup" style="display:block">
+  <div class="radio">
+    <label>Вы играете:</label>
+    <label><input type="radio" name="color" value="white" checked> белыми</label>
+    <label><input type="radio" name="color" value="black"> чёрными</label>
+  </div>
+  <div class="row">
+    <div><label>Сила Elo (пусто = макс.)</label><input id="elo" inputmode="numeric" placeholder="1320–3190"></div>
+    <div><label>Время хода, сек</label><input id="secs" type="number" value="1" min="0.1" max="5" step="0.1"></div>
+  </div>
+  <label>Чувствительность (при плохом свете 1.5–2)</label>
+  <input id="sens" type="number" value="1" min="0.3" max="4" step="0.1">
+  <button id="go">Включить камеру и начать</button>
+  <small>Нужен доступ к камере. Телефон закрепите над доской неподвижно.</small>
+</div>
+
+<!-- 2. калибровка -->
+<div class="screen card" id="s-calib">
+  <div id="calibText">Расставьте фигуры в начальную позицию, закрепите телефон над доской и нажмите «Снять кадр».</div>
+  <button id="snap">Снять кадр</button>
+  <div class="row">
+    <button id="undo" class="sec" style="display:none">Отменить точку</button>
+    <button id="done" style="display:none" disabled>Готово</button>
+  </div>
+</div>
+
+<!-- 3. игра -->
+<div class="screen card" id="s-play">
+  <div id="msg"></div>
+  <div id="choices"></div>
+  <button id="main">✔ Я сделал свой ход</button>
+  <div id="board"></div>
+  <div id="eval"></div>
+  <div id="pgn"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const NAMES = ["a8", "h8", "h1", "a1"];
+const PIECES = {K:"♔",Q:"♕",R:"♖",B:"♗",N:"♘",P:"♙",k:"♚",q:"♛",r:"♜",b:"♝",n:"♞",p:"♟"};
+let sid = null, myColor = "white", cw = 0, ch = 0, corners = [], busy = false;
+const video = $("video"), freeze = $("freeze"), ov = $("overlay");
+const snapCanvas = document.createElement("canvas");
+const cap = document.createElement("canvas");
+
+function show(id) {
+  document.querySelectorAll(".screen").forEach(e => e.style.display = "none");
+  $(id).style.display = "block";
+}
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: {ideal: "environment"}, width: {ideal: 1920}, height: {ideal: 1080}},
+    audio: false});
+  video.srcObject = stream;
+  await video.play();
+  const s = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+  cw = Math.round(video.videoWidth * s);
+  ch = Math.round(video.videoHeight * s);
+  for (const c of [freeze, ov, snapCanvas, cap]) { c.width = cw; c.height = ch; }
+  $("stage").style.display = "block";
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+
+async function post(url, fields, blob) {
+  const fd = new FormData();
+  for (const k in fields) fd.append(k, fields[k]);
+  if (blob) fd.append("frame", blob, "f.jpg");
+  const r = await fetch(url, {method: "POST", body: fd});
+  const j = await r.json().catch(() => ({status: "error", msg: "Ошибка сервера"}));
+  if (j.status === "expired") { alert(j.msg); location.reload(); }
+  return j;
+}
+
+function frameBlob() {
+  cap.getContext("2d").drawImage(video, 0, 0, cw, ch);
+  return new Promise(r => cap.toBlob(r, "image/jpeg", 0.88));
+}
+
+/* ждём, пока картинка перестанет двигаться (рука убрана) */
+const tiny = document.createElement("canvas");
+tiny.width = 64; tiny.height = 48;
+const tctx = tiny.getContext("2d", {willReadFrequently: true});
+function tinyGray() {
+  tctx.drawImage(video, 0, 0, 64, 48);
+  const d = tctx.getImageData(0, 0, 64, 48).data, g = new Float32Array(64 * 48);
+  for (let i = 0; i < g.length; i++) g[i] = (d[i*4] + d[i*4+1] + d[i*4+2]) / 3;
+  return g;
+}
+async function waitStable(timeout = 8000) {
+  let prev = tinyGray(), stable = 0;
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    await sleep(150);
+    const g = tinyGray();
+    let mean = 0;
+    for (let i = 0; i < g.length; i++) mean += g[i] - prev[i];
+    mean /= g.length;                       // общий сдвиг яркости (автоэкспозиция)
+    let diff = 0;
+    for (let i = 0; i < g.length; i++) diff += Math.abs(g[i] - prev[i] - mean);
+    diff /= g.length;
+    prev = g;
+    stable = diff < 2.0 ? stable + 1 : 0;
+    if (stable >= 4) return true;
+  }
+  return false;
+}
+
+/* ---- старт ---- */
+$("go").onclick = async () => {
+  try { await startCamera(); }
+  catch (e) { alert("Камера недоступна: " + e.message + "\nНужен HTTPS и разрешение на камеру."); return; }
+  myColor = document.querySelector("input[name=color]:checked").value;
+  const j = await post("/api/start", {color: myColor, elo: $("elo").value,
+                                      secs: $("secs").value, sens: $("sens").value});
+  if (j.status !== "ok") { alert(j.msg); return; }
+  sid = j.sid;
+  show("s-calib");
+};
+
+/* ---- калибровка: 4 тапа по углам игрового поля ---- */
+$("snap").onclick = () => {
+  snapCanvas.getContext("2d").drawImage(video, 0, 0, cw, ch);
+  corners = [];
+  video.style.display = "none"; freeze.style.display = "block";
+  $("snap").style.display = "none"; $("undo").style.display = "block"; $("done").style.display = "block";
+  drawCorners();
+};
+freeze.addEventListener("pointerdown", e => {
+  if (corners.length >= 4) return;
+  const r = freeze.getBoundingClientRect();
+  corners.push([(e.clientX - r.left) * cw / r.width, (e.clientY - r.top) * ch / r.height]);
+  drawCorners();
+});
+$("undo").onclick = () => {
+  if (corners.length) { corners.pop(); drawCorners(); }
+  else {  // вернуться к видео и переснять
+    video.style.display = "block"; freeze.style.display = "none";
+    $("snap").style.display = "block"; $("undo").style.display = "none"; $("done").style.display = "none";
+    $("calibText").textContent = "Нажмите «Снять кадр», когда доска в кадре.";
+  }
+};
+function drawCorners() {
+  const c = freeze.getContext("2d");
+  c.drawImage(snapCanvas, 0, 0);
+  c.lineWidth = cw / 200; c.strokeStyle = "#3ea6ff"; c.fillStyle = "#ff5d5d";
+  c.font = (cw / 30) + "px sans-serif";
+  if (corners.length > 1) {
+    c.beginPath(); c.moveTo(...corners[0]);
+    corners.slice(1).forEach(p => c.lineTo(...p));
+    if (corners.length === 4) c.closePath();
+    c.stroke();
+  }
+  corners.forEach((p, i) => {
+    c.beginPath(); c.arc(p[0], p[1], cw / 90, 0, 7); c.fill();
+    c.fillText(NAMES[i], p[0] + cw / 60, p[1] - cw / 60);
+  });
+  $("done").disabled = corners.length < 4;
+  $("calibText").textContent = corners.length < 4
+    ? `Тапните угол ${NAMES[corners.length]} (внешний угол игрового поля). Порядок: a8, h8, h1, a1 — как на доске, a8 — левый угол чёрной стороны.`
+    : "Проверьте рамку по краям доски и нажмите «Готово».";
+}
+$("done").onclick = async () => {
+  $("done").disabled = true;
+  const blob = await new Promise(r => snapCanvas.toBlob(r, "image/jpeg", 0.9));
+  const j = await post("/api/calibrate", {sid, corners: JSON.stringify(corners)}, blob);
+  video.style.display = "block"; freeze.style.display = "none";
+  show("s-play");
+  render(j);
+};
+
+/* ---- игра ---- */
+$("main").onclick = async () => {
+  if (busy) return;
+  busy = true; $("main").disabled = true;
+  $("msg").textContent = "Уберите руки от доски…";
+  await waitStable();
+  const blob = await frameBlob();
+  $("msg").textContent = "Анализирую…";
+  const j = await post("/api/check", {sid}, blob);
+  render(j);
+  busy = false; $("main").disabled = false;
+};
+
+function render(j) {
+  $("msg").textContent = j.msg || "";
+  $("pgn").textContent = j.pgn || "";
+  $("eval").textContent = j.eval ? "Оценка (за белых): " + j.eval : "";
+  if (j.fen) drawBoard(j.fen);
+  const ctx = ov.getContext("2d");
+  ctx.clearRect(0, 0, cw, ch);
+  if (j.hint) drawArrow(ctx, j.hint.from_xy, j.hint.to_xy);
+  $("main").textContent = j.hint ? "✔ Я сделал ход движка" : "✔ Я сделал свой ход";
+  $("main").style.display = j.status === "over" ? "none" : "block";
+  const box = $("choices");
+  box.innerHTML = "";
+  if (j.status === "choose") {
+    j.choices.forEach((label, i) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.onclick = async () => { box.innerHTML = ""; render(await post("/api/choose", {sid, idx: i})); };
+      box.appendChild(b);
+    });
+    const c = document.createElement("button");
+    c.className = "sec"; c.textContent = "Отмена";
+    c.onclick = async () => { box.innerHTML = ""; render(await post("/api/choose", {sid, idx: -1})); };
+    box.appendChild(c);
+    $("main").style.display = "none";
+  }
+}
+
+function drawArrow(ctx, a, b) {
+  const lw = cw / 60, ang = Math.atan2(b[1] - a[1], b[0] - a[0]), head = lw * 3.2;
+  ctx.strokeStyle = ctx.fillStyle = "rgba(255,60,60,.92)";
+  ctx.lineWidth = lw; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(a[0], a[1], lw * 1.6, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]);
+  ctx.lineTo(b[0] - Math.cos(ang) * head * .6, b[1] - Math.sin(ang) * head * .6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(b[0], b[1]);
+  ctx.lineTo(b[0] - head * Math.cos(ang - .45), b[1] - head * Math.sin(ang - .45));
+  ctx.lineTo(b[0] - head * Math.cos(ang + .45), b[1] - head * Math.sin(ang + .45));
+  ctx.closePath(); ctx.fill();
+}
+
+function drawBoard(fen) {
+  const rows = fen.split("/").map(r => {
+    const out = [];
+    for (const ch of r) { if (/\d/.test(ch)) for (let i = 0; i < +ch; i++) out.push(""); else out.push(ch); }
+    return out;
+  });  // rows[0] = 8-я горизонталь
+  const flip = myColor === "black";
+  let html = "";
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const rr = flip ? 7 - r : r, cc = flip ? 7 - c : c;
+    const p = rows[rr][cc];
+    html += `<div class="${(rr + cc) % 2 === 0 ? "l" : "d"}">${p ? PIECES[p] : ""}</div>`;
+  }
+  $("board").innerHTML = html;
+}
+</script>
+</body>
+</html>
