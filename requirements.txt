@@ -1,0 +1,5 @@
+flask
+gunicorn
+python-chess
+opencv-python-headless
+numpy
